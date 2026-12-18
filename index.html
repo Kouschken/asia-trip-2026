@@ -1687,6 +1687,48 @@ const nowJapan=()=>new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Tokyo'}
 const h=(x)=>esc(x);
 function travelPanel(title,content,note=''){extraPanel(title,content,note);const cls=title==='💕 COUPLE QUIZ'?'tripStickyCouple':title==='🔐 TRAVEL TIME CAPSULE'?'tripStickyCapsule':'';if(cls){const panel=$('panelView');panel.classList.add(cls);panel.style.setProperty('--trip-sticky-first-height',panel.querySelector('.panelList>.panelItem:first-child')?.offsetHeight+'px');tripPinLanguageControls()}}
 function travelSaveMessage(p){p.then(()=>extraMessage('保存しました ✓')).catch(e=>extraMessage('保存できませんでした: '+e.message,true))}
+// V21.50: after the original opening date, copy ONLY the signed-in owner's saved
+// capsule answers to an immutable, two-member-only document. No shared itinerary writes.
+let capsuleReleaseUnsubs=[],capsuleReleased={},capsuleReleaseState={},capsuleReleaseEpoch=0;
+function capsuleReleaseDoc(id){return doc(db,'timeCapsule',id)}
+function capsuleHasAnswers(value){return !!value&&typeof value==='object'&&!Array.isArray(value)&&Object.values(value).some(v=>typeof v==='string'&&v.trim())}
+function capsuleRefresh(){if(currentView==='timecapsule'&&currentExtra==='timecapsule'&&personalReady&&extrasReady)renderTravel('timecapsule')}
+function stopCapsuleRelease(){
+ capsuleReleaseEpoch++;capsuleReleaseUnsubs.forEach(fn=>fn());capsuleReleaseUnsubs=[];
+ capsuleReleased={};capsuleReleaseState={};
+}
+function startCapsuleRelease(uid){
+ if(!QUIZ_USERS.includes(uid)||Date.now()<capsuleOpen)return;
+ const epoch=capsuleReleaseEpoch,active=()=>auth.currentUser?.uid===uid&&capsuleReleaseEpoch===epoch;
+ for(const id of QUIZ_USERS){
+  capsuleReleaseState[id]='loading';
+  capsuleReleaseUnsubs.push(onSnapshot(capsuleReleaseDoc(id),{includeMetadataChanges:true},snap=>{
+   if(!active())return;
+   const answers=snap.exists()?snap.data()?.answers:null;
+   if(capsuleHasAnswers(answers)){capsuleReleased[id]=answers;capsuleReleaseState[id]='ready'}
+   else if(!snap.metadata.fromCache){delete capsuleReleased[id];capsuleReleaseState[id]='missing'}
+   capsuleRefresh();
+  },error=>{
+   if(!active())return;
+   capsuleReleaseState[id]='error';console.warn('Time Capsule read:',error.code||error.message);capsuleRefresh();
+  }));
+ }
+ // A transaction always reads actual Firestore data, never a cached draft.
+ // Existing answers are not overwritten; no other personal fields are copied.
+ const source=doc(db,'users',uid,'trips','asia-trip-2026'),target=capsuleReleaseDoc(uid);
+ runTransaction(db,async tx=>{
+  if(!active())return;
+  const existing=await tx.get(target);
+  if(existing.exists()||!active())return;
+  const saved=await tx.get(source);
+  const draft=saved.exists()?saved.data()?.capsuleDraft:null;
+  if(!active()||!capsuleHasAnswers(draft))return;
+  tx.set(target,{answers:{...draft}});
+ }).catch(error=>{
+  if(!active())return;
+  capsuleReleaseState[uid]='error';console.warn('Time Capsule sync:',error.code||error.message);capsuleRefresh();
+ });
+}
 function renderTravel(v){
  const uid=me(),P=personal,S=sharedExtras;
  if(v==='couplequiz'){
@@ -1728,16 +1770,19 @@ function renderTravel(v){
  }
  if(v==='timecapsule'){
   const editable=Date.now()<capsuleCutoff,open=Date.now()>=capsuleOpen;
-  const draft=P.capsuleDraft||{},pub=S.capsulePublic||{};
+  const draft=P.capsuleDraft||{},legacy=S.capsulePublic||{};
   const japanese=timeCapsuleLang==='ja';
   const capText=(en,ja)=>japanese?ja:en;
+  const partner=QUIZ_USERS.find(id=>id!==uid);
+  const answersFor=id=>capsuleHasAnswers(capsuleReleased[id])?capsuleReleased[id]:id===uid&&capsuleHasAnswers(draft)?draft:capsuleHasAnswers(legacy[id])?legacy[id]:null;
+  const mine=open?answersFor(uid):null,theirs=open&&partner?answersFor(partner):null;
+  const answerText=(answers,key,id)=>answers?h(answers[key]||capText('No answer','未回答')):h(capsuleReleaseState[id]==='error'?capText('Could not sync. Check Firebase rules.','同期できません。Firebaseのルールを確認してください。'):capsuleReleaseState[id]==='missing'?capText('Saved answers have not synced yet.','保存済みの回答がまだ同期されていません。'):capText('Loading saved answers…','保存済みの回答を読み込み中…'));
   const capsuleAllQuestions=[...capsuleQuestions,...capsuleAddedQuestions],capsuleAllEnglish=[...capsuleQuestionsEnglish,...capsuleAddedQuestionsEnglish];
-  const content=capsuleQuestionOrder.map((key,i)=>`<div class="panelItem"><b>${i+1}. ${h(japanese?capsuleAllQuestions[key]:capsuleAllEnglish[key])}</b>${editable?`<textarea data-capsule="${key}" maxlength="1200" placeholder="${capText('Only you can edit this','編集できるのはあなただけです')}">${h(draft[key]||'')}</textarea>`:`<p>${h(draft[key]||capText('No answer','未回答'))}</p>`}${open?`<div class="tripAnswer"><b>${capText('Unsealed answers','開封された回答')}</b>${Object.entries(pub).map(([who,answers])=>`<p>${h(who===uid?capText('自分','自分'):who)}：${h(answers?.[key]||capText('No answer','未回答'))}</p>`).join('')}</div>`:''}</div>`).join('');
-  travelPanel('🔐 TRAVEL TIME CAPSULE',`<div class="panelItem"><div style="display:flex;justify-content:flex-end;gap:6px;margin-bottom:10px"><button type="button" class="extraBtn" id="capsuleLangEn" aria-pressed="${!japanese}">ENGLISH</button><button type="button" class="extraBtn" id="capsuleLangJa" aria-pressed="${japanese}">日本語</button></div><b>${editable?capText('✏️ Editable until Nov 20','✏️ 11月20日まで編集できます'):open?capText('🎁 Time to open!','🎁 開封の時間です！'):capText('🔒 Answers are locked','🔒 回答はロックされています')}</b><p class="extraMuted">${capText('Editing closes: Nov 21, 2026 at 00:00 JST','編集期限：2026年11月21日 00:00（日本時間）')}<br>${capText('Opens: Nov 28, 2026 at 01:00 JST','開封日時：2026年11月28日 01:00（日本時間）')}</p></div>${content}${editable?`<button class="extraBtn" id="capsuleSave">${capText('💾 Save my answers','💾 回答を保存')}</button>`:''}`,capText('Answers are saved privately to your account. To view each other’s answers after opening, both accounts must complete the release process.','回答はそれぞれのアカウントに非公開で保存されます。開封後にお互いの回答を見るには、両方のアカウントで公開手続きを完了する必要があります。'));
+  const content=capsuleQuestionOrder.map((key,i)=>`<div class="panelItem"><b>${i+1}. ${h(japanese?capsuleAllQuestions[key]:capsuleAllEnglish[key])}</b>${editable?`<textarea data-capsule="${key}" maxlength="1200" placeholder="${capText('Only you can edit this','編集できるのはあなただけです')}">${h(draft[key]||'')}</textarea>`:open?`<div class="tripAnswer"><b>${capText('You','自分')}</b><p>${answerText(mine,key,uid)}</p><b>${capText('Partner','パートナー')}</b><p>${answerText(theirs,key,partner)}</p></div>`:`<p>${h(draft[key]||capText('No answer','未回答'))}</p>`}</div>`).join('');
+  travelPanel('🔐 TRAVEL TIME CAPSULE',`<div class="panelItem"><div style="display:flex;justify-content:flex-end;gap:6px;margin-bottom:10px"><button type="button" class="extraBtn" id="capsuleLangEn" aria-pressed="${!japanese}">ENGLISH</button><button type="button" class="extraBtn" id="capsuleLangJa" aria-pressed="${japanese}">日本語</button></div><b>${editable?capText('✏️ Editable until Nov 20','✏️ 11月20日まで編集できます'):open?capText('🎁 Opened','🎁 開封済み'):capText('🔒 Answers are locked','🔒 回答はロックされています')}</b><p class="extraMuted">${capText('Editing closes: Nov 21, 2026 at 00:00 JST','編集期限：2026年11月21日 00:00（日本時間）')}<br>${capText('Opens: Nov 28, 2026 at 01:00 JST','開封日時：2026年11月28日 01:00（日本時間）')}</p></div>${content}${editable?`<button class="extraBtn" id="capsuleSave">${capText('💾 Save my answers','💾 回答を保存')}</button>`:''}`,open?capText('Saved answers are revealed automatically for the two of you. No manual release is required.','保存済みの回答は2人に自動で公開されます。手動の公開手続きは不要です。'):capText('Answers are saved privately to your account until opening.','開封までは回答はそれぞれのアカウントに非公開で保存されます。'));
   $('capsuleLangEn').onclick=()=>{timeCapsuleLang='en';renderTravel(v)};
   $('capsuleLangJa').onclick=()=>{timeCapsuleLang='ja';renderTravel(v)};
   if(editable)$('capsuleSave').onclick=async()=>{const x={};document.querySelectorAll('[data-capsule]').forEach(t=>x[t.dataset.capsule]=t.value.trim());P.capsuleDraft=x;await savePersonal();renderTravel(v)};
-  if(open&&!pub[uid]&&Object.keys(draft).length){S.capsulePublic={...pub,[uid]:draft};saveSharedExtras()}
  }
  if(v==='currency'){
   const units=[['JPY','🇯🇵 Japanese yen'],['HKD','🇭🇰 Hong Kong dollar'],['THB','🇹🇭 Thai baht'],['KHR','🇰🇭 Cambodian riel'],['USD','🇰🇭 US dollar (Cambodia)'],['VND','🇻🇳 Vietnamese dong']];
@@ -1842,7 +1887,7 @@ function tripApplyPersonal(d){personal={...initialPersonal(),...d};personalReady
   if(currentView===currentExtra&&extraViews.includes(currentExtra))try{renderExtra(currentExtra)}catch(e){console.error('Personal view render:',e);tripShowLoadError('Personal view',e)}
 }
 $('loginBtn').onclick=async()=>{try{await signInWithEmailAndPassword(auth,$('loginEmail').value.trim(),$('loginPassword').value)}catch(e){$('authError').textContent='メールアドレスまたはパスワードを確認してください。'}};$('logoutBtn').onclick=()=>{if(window.tripDocumentsLock)window.tripDocumentsLock();$('authOverlay').classList.remove('hidden');return signOut(auth)};onAuthStateChanged(auth,async u=>{
-  if(unsub)unsub();if(personalUnsub)personalUnsub();stopQuizListeners();
+  if(unsub)unsub();if(personalUnsub)personalUnsub();stopQuizListeners();stopCapsuleRelease();
   unsub=null;personalUnsub=null;personalReady=false;extrasReady=false;
   if(!u){personal={};sharedExtras={};$('authOverlay').classList.remove('hidden');return}
   $('authOverlay').classList.add('hidden');$('userEmail').textContent=u.email||'';
@@ -1851,6 +1896,7 @@ $('loginBtn').onclick=async()=>{try{await signInWithEmailAndPassword(auth,$('log
   if(cachedShared){try{tripApplyShared(cachedShared);sync('Saved data · connecting…')}catch(e){console.error('Shared cache:',e)}}
   if(cachedPersonal){try{tripApplyPersonal(cachedPersonal)}catch(e){console.error('Personal cache:',e)}}
   try{startQuizListeners()}catch(e){console.error('Quiz listener setup:',e)}
+  try{startCapsuleRelease(u.uid)}catch(e){console.error('Time Capsule setup:',e)}
   try{
     // Attach listeners immediately: waiting for getDoc before subscribing caused long loading stalls.
     let firstShared=true;
